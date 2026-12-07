@@ -79,6 +79,8 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         data = await (await c.bot.get_file(file_id)).download_as_bytearray()
         r = requests.post(f"{sd}/describe?prompt={urllib.parse.quote(u.message.text)}", data=bytes(data), timeout=180,
                           headers={**SD_HEADERS, "Content-Type": "application/octet-stream"})
+        if r.status_code == 501:
+            return await msg.edit_text("❌ " + r.text)
         r.raise_for_status()
         await u.message.reply_photo(r.content, caption=u.message.text[:1000])
         await msg.delete()

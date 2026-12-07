@@ -1,21 +1,30 @@
 # الصق هذا كله في خلية Colab (Runtime > Change runtime type > T4 GPU) وشغّله
+MODE = "flux"  # "flux": أقوى توليد من البرومبت (بدون توليد بنفس الوجه) | "sdxl": أضعف بس يدعم الوجه
+# T4 (15GB) ما يتسع لـ FLUX و SDXL مع بعض، فكل تشغيل يحمّل واحد بس
 import subprocess, sys, re, threading, io, secrets
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "diffusers", "transformers", "accelerate", "flask"], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "diffusers", "transformers", "accelerate", "flask", "bitsandbytes", "sentencepiece", "protobuf"], check=True)
 subprocess.run("wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O cloudflared && chmod +x cloudflared", shell=True, check=True)
 
 import torch
-from diffusers import AutoPipelineForText2Image
+from diffusers import AutoPipelineForText2Image, FluxPipeline, PipelineQuantizationConfig
 from flask import Flask, request, send_file
 
 from PIL import Image
 from transformers import AutoProcessor, AutoModelForImageTextToText
 
-pipe = AutoPipelineForText2Image.from_pretrained("stabilityai/sdxl-turbo", torch_dtype=torch.float16, variant="fp16").to("cuda")
 vp = AutoProcessor.from_pretrained("Qwen/Qwen2-VL-2B-Instruct", max_pixels=512 * 28 * 28)
 vm = AutoModelForImageTextToText.from_pretrained("Qwen/Qwen2-VL-2B-Instruct", torch_dtype=torch.float16).to("cuda")
-pipe.load_ip_adapter("h94/IP-Adapter", subfolder="sdxl_models", weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors", image_encoder_folder="models/image_encoder")
-pipe.vae.to(torch.float32)  # this diffusers build keeps some VAE layers fp32; decode fully in fp32
-vm.to("cpu")  # T4 can't hold SDXL + face encoder + vision model; swap the vision model in only while used
+vm.to("cpu")  # T4 can't hold the image model + vision model; swap the vision model in only while used
+if MODE == "flux":
+    # 4-bit so the 12B transformer + T5 fit in T4 VRAM; bf16 because T5 overflows in fp16
+    pipe = FluxPipeline.from_pretrained("black-forest-labs/FLUX.1-schnell", torch_dtype=torch.bfloat16,
+        quantization_config=PipelineQuantizationConfig(quant_backend="bitsandbytes_4bit",
+            quant_kwargs={"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": torch.bfloat16},
+            components_to_quantize=["transformer", "text_encoder_2"])).to("cuda")
+else:
+    pipe = AutoPipelineForText2Image.from_pretrained("stabilityai/sdxl-turbo", torch_dtype=torch.float16, variant="fp16").to("cuda")
+    pipe.load_ip_adapter("h94/IP-Adapter", subfolder="sdxl_models", weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors", image_encoder_folder="models/image_encoder")
+    pipe.vae.to(torch.float32)  # this diffusers build keeps some VAE layers fp32; decode fully in fp32
 BLANK = Image.new("RGB", (224, 224))
 lock = threading.Lock()
 app = Flask(__name__)
@@ -27,6 +36,13 @@ def auth():  # the tunnel URL is public; only the bot knows the key
         return "unauthorized", 401
 
 def run(prompt, face=None):
+    if MODE == "flux":
+        if face:
+            return "التوليد بنفس الوجه يحتاج MODE = \"sdxl\" في Colab", 501
+        with lock:
+            img = pipe(prompt, num_inference_steps=4, guidance_scale=0.0, height=1024, width=1024, max_sequence_length=256).images[0]
+        buf = io.BytesIO(); img.save(buf, "PNG"); buf.seek(0)
+        return send_file(buf, mimetype="image/png")
     with lock:  # ip-adapter scale is shared pipeline state
         pipe.set_ip_adapter_scale(0.7 if face else 0.0)
         lat = pipe(prompt, ip_adapter_image=face or BLANK, num_inference_steps=4, guidance_scale=0.0, output_type="latent").images
