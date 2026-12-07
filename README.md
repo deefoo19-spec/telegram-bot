@@ -57,3 +57,9 @@ python bot.py
 - رابط Colab محمي بمفتاح `SD_KEY`؛ أي طلب بدونه يرجع 401.
 - تيليجرام ما يقبل ملفات أكبر من 50MB من البوت.
 - لا ترفع `.env` لـ GitHub أو أي مكان عام (موجود في `.gitignore`).
+
+## التشغيل التلقائي على الكمبيوتر
+البوت يشتغل لحاله مع تسجيل الدخول للويندوز عن طريق مهمة `TelegramBot` في Task Scheduler، ويعيد نفسه إذا طاح (كل دقيقة).
+- إيقاف: `Stop-ScheduledTask TelegramBot` ثم أوقف `pythonw.exe`
+- إلغاء نهائي: `Unregister-ScheduledTask TelegramBot`
+- الآيفون ما يقدر يشغّل البوت (iOS يوقف البرامج في الخلفية)، وOracle المجاني يحتاج بطاقة.
