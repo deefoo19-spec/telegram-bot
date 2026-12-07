@@ -134,10 +134,14 @@ async def describe(q, c, file_id):
     if not key:
         return await msg.edit_text("❌ تحليل الصورة يحتاج GEMINI_KEY في ملف .env أو سيرفر Colab شغال")
     try:
-        r = requests.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent",
-                          headers={"x-goog-api-key": key}, timeout=120, json={"contents": [{"parts": [
-                              {"text": "Write a detailed English text-to-image prompt that would recreate this image: subject, style, composition, lighting, colors, camera/lens, mood. Output only the prompt."},
-                              {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(bytes(data)).decode()}}]}]})
+        body = {"contents": [{"parts": [
+            {"text": "Write a detailed English text-to-image prompt that would recreate this image: subject, style, composition, lighting, colors, camera/lens, mood. Output only the prompt."},
+            {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(bytes(data)).decode()}}]}]}
+        for model in ("gemini-flash-latest", "gemini-flash-lite-latest"):  # free tier often 503s on the main model
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": key}, timeout=120, json=body)
+            if r.status_code not in (429, 503):
+                break
         r.raise_for_status()
         await msg.edit_text(r.json()["candidates"][0]["content"]["parts"][0]["text"][:4000])
     except Exception as e:
