@@ -1,4 +1,4 @@
-import os, re, tempfile, urllib.parse
+import base64, os, re, tempfile, urllib.parse
 import requests, yt_dlp
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, ContextTypes, filters
@@ -129,8 +129,19 @@ async def describe(q, c, file_id):
             return await msg.edit_text(r.text)
         except Exception as e:
             return await msg.edit_text(f"❌ فشل: {str(e)[:300]}")
-    # Pollinations dropped image input for anonymous use (Dec 2026), so there is no free fallback
-    await msg.edit_text("❌ تحليل الصورة يحتاج سيرفر Colab شغال")
+    # Pollinations dropped anonymous image input (Dec 2026); Gemini's free API key needs no card
+    key = os.environ.get("GEMINI_KEY")
+    if not key:
+        return await msg.edit_text("❌ تحليل الصورة يحتاج GEMINI_KEY في ملف .env أو سيرفر Colab شغال")
+    try:
+        r = requests.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent",
+                          headers={"x-goog-api-key": key}, timeout=120, json={"contents": [{"parts": [
+                              {"text": "Write a detailed English text-to-image prompt that would recreate this image: subject, style, composition, lighting, colors, camera/lens, mood. Output only the prompt."},
+                              {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(bytes(data)).decode()}}]}]})
+        r.raise_for_status()
+        await msg.edit_text(r.json()["candidates"][0]["content"]["parts"][0]["text"][:4000])
+    except Exception as e:
+        await msg.edit_text(f"❌ فشل: {str(e)[:300]}")
 
 async def img(u: Update, c: ContextTypes.DEFAULT_TYPE):
     prompt = " ".join(c.args)
