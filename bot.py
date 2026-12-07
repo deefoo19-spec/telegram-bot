@@ -37,6 +37,11 @@ async def on_choice(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if kind == "g":
         c.user_data["edit_photo"] = url
         return await q.edit_message_text("✍️ اكتب البرومبت (بالإنجليزي أفضل):")
+    if kind == "v" and "snapchat.com" in url and "/spotlight/" not in url:
+        try:
+            return await send_snap(q, url)
+        except Exception as e:
+            return await q.edit_message_text(f"❌ فشل التحميل: {str(e)[:300]}")
     await q.edit_message_text("⏳ جاري التحميل…")
     with tempfile.TemporaryDirectory() as d:
         opts = {"outtmpl": f"{d}/%(id)s.%(ext)s", "quiet": True, "noplaylist": True}
@@ -57,6 +62,29 @@ async def on_choice(u: Update, c: ContextTypes.DEFAULT_TYPE):
             await q.delete_message()
         except Exception as e:
             await q.edit_message_text(f"❌ فشل التحميل: {str(e)[:300]}")
+
+def snap_story(url):
+    # yt-dlp only knows Spotlight; public stories/highlights sit in the page's RSC payload as sequence items
+    # shortcut: scrapes snapchat.com's page markup, breaks when they change it
+    t = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"}).text.replace('\\"', '"').replace(r"\u0026", "&")
+    out = {}
+    for seq in re.findall(r'"sequence":\{"items":\[(.*?)\]', t):
+        for kind, mid, src in re.findall(r'"kind":"(video|image)","id":"([^"]+)","src":"([^"]+)"', seq):
+            out.setdefault(mid, (kind, src))
+    return list(out.values())
+
+async def send_snap(q, url):
+    items = snap_story(url)
+    if not items:
+        return await q.edit_message_text("❌ ما لقيت ستوري عامة في هالرابط (ستوريات الأصدقاء الخاصة ما تنزل)")
+    await q.edit_message_text(f"⏳ لقيت {len(items)}، أرسلها…")
+    for kind, src in items[:10]:
+        data = requests.get(src, timeout=120).content
+        if kind == "video":
+            await q.message.reply_video(data, read_timeout=300, write_timeout=300, supports_streaming=True)
+        else:
+            await q.message.reply_photo(data)
+    await q.delete_message()
 
 async def on_photo(u: Update, c: ContextTypes.DEFAULT_TYPE):
     mid = u.message.message_id
