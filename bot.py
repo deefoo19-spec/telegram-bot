@@ -1,4 +1,4 @@
-import base64, os, re, tempfile, urllib.parse
+import asyncio, base64, logging, os, re, tempfile, urllib.parse
 import requests, yt_dlp
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, ContextTypes, filters
@@ -11,6 +11,8 @@ if os.path.exists(_env):
             _k, _v = _l.strip().split("=", 1)
             if _v:
                 os.environ.setdefault(_k, _v)
+logging.basicConfig(filename=os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.log"),
+                    level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
 TOKEN = os.environ["BOT_TOKEN"]
 SD_HEADERS = {"X-Key": os.environ.get("SD_KEY", "")}
 URL_RE = re.compile(r"https?://\S+")
@@ -53,7 +55,7 @@ async def on_choice(u: Update, c: ContextTypes.DEFAULT_TYPE):
             opts |= {"format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv*[height<=720]+ba/b[height<=720]/b", "merge_output_format": "mp4"}
         try:
             with yt_dlp.YoutubeDL(opts) as y:
-                y.extract_info(url)
+                await asyncio.to_thread(y.extract_info, url)
             path = os.path.join(d, os.listdir(d)[0])
             if os.path.getsize(path) > 50 * 1024 * 1024:  # Telegram bot upload limit
                 return await q.edit_message_text("❌ الملف أكبر من 50 ميجا، تيليجرام ما يسمح للبوت يرسله. جرّب 🎵 صوت")
@@ -66,23 +68,26 @@ async def on_choice(u: Update, c: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             await q.edit_message_text(f"❌ فشل التحميل: {str(e)[:300]}")
 
-def snap_story(url):
+def snap_story(url):  # blocking; call via asyncio.to_thread
     # yt-dlp only knows Spotlight; public stories/highlights sit in the page's RSC payload as sequence items
     # shortcut: scrapes snapchat.com's page markup, breaks when they change it
     t = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"}).text.replace('\\"', '"').replace(r"\u0026", "&")
-    out = {}
+    # the first sequence is the story the link opens; later ones are the profile's highlights (100+ clips)
     for seq in re.findall(r'"sequence":\{"items":\[(.*?)\]', t):
-        for kind, mid, src in re.findall(r'"kind":"(video|image)","id":"([^"]+)","src":"([^"]+)"', seq):
-            out.setdefault(mid, (kind, src))
-    return list(out.values())
+        items = re.findall(r'"kind":"(video|image)","id":"[^"]+","src":"([^"]+)"', seq)
+        if items:
+            return items
+    return []
+
+MAX_SNAPS = 20
 
 async def send_snap(q, url):
-    items = snap_story(url)
+    items = await asyncio.to_thread(snap_story, url)
     if not items:
         return await q.edit_message_text("❌ ما لقيت ستوري عامة في هالرابط (ستوريات الأصدقاء الخاصة ما تنزل)")
-    await q.edit_message_text(f"⏳ لقيت {len(items)}، أرسلها…")
-    for kind, src in items[:10]:
-        data = requests.get(src, timeout=120).content
+    await q.edit_message_text(f"⏳ لقيت {len(items)}، أرسل {min(len(items), MAX_SNAPS)}…")
+    for kind, src in items[:MAX_SNAPS]:
+        data = (await asyncio.to_thread(requests.get, src, timeout=120)).content
         if kind == "video":
             await q.message.reply_video(data, read_timeout=300, write_timeout=300, supports_streaming=True)
         else:
@@ -108,7 +113,7 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     msg = await u.message.reply_text("🎨 جاري التوليد…")
     try:
         data = await (await c.bot.get_file(file_id)).download_as_bytearray()
-        r = requests.post(f"{sd}/describe?prompt={urllib.parse.quote(u.message.text)}", data=bytes(data), timeout=180,
+        r = await asyncio.to_thread(requests.post, f"{sd}/describe?prompt={urllib.parse.quote(u.message.text)}", data=bytes(data), timeout=180,
                           headers={**SD_HEADERS, "Content-Type": "application/octet-stream"})
         if r.status_code == 501:
             return await msg.edit_text("❌ " + r.text)
@@ -124,7 +129,7 @@ async def describe(q, c, file_id):
     sd = os.environ.get("SD_URL")
     if sd:
         try:
-            r = requests.post(f"{sd}/describe", data=bytes(data), timeout=180, headers=SD_HEADERS)
+            r = await asyncio.to_thread(requests.post, f"{sd}/describe", data=bytes(data), timeout=180, headers=SD_HEADERS)
             r.raise_for_status()
             return await msg.edit_text(r.text)
         except Exception as e:
@@ -138,7 +143,7 @@ async def describe(q, c, file_id):
             {"text": "Write a detailed English text-to-image prompt that would recreate this image: subject, style, composition, lighting, colors, camera/lens, mood. Output only the prompt."},
             {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(bytes(data)).decode()}}]}]}
         for model in ("gemini-flash-latest", "gemini-flash-lite-latest"):  # free tier often 503s on the main model
-            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            r = await asyncio.to_thread(requests.post, f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                               headers={"x-goog-api-key": key}, timeout=120, json=body)
             if r.status_code not in (429, 503):
                 break
@@ -155,7 +160,7 @@ async def img(u: Update, c: ContextTypes.DEFAULT_TYPE):
     try:
         sd = os.environ.get("SD_URL")  # Colab server; falls back to Pollinations when unset
         url = f"{sd}/?prompt={urllib.parse.quote(prompt)}" if sd else f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt)}?width=1024&height=1024&nologo=true"
-        r = requests.get(url, timeout=180, headers=SD_HEADERS if sd else {})
+        r = await asyncio.to_thread(requests.get, url, timeout=180, headers=SD_HEADERS if sd else {})
         r.raise_for_status()
         await u.message.reply_photo(r.content, caption=prompt[:1000])
         await msg.delete()
