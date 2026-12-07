@@ -1,4 +1,4 @@
-import base64, os, re, tempfile, urllib.parse
+import os, re, tempfile, urllib.parse
 import requests, yt_dlp
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, ContextTypes, filters
@@ -14,14 +14,15 @@ if os.path.exists(_env):
 TOKEN = os.environ["BOT_TOKEN"]
 SD_HEADERS = {"X-Key": os.environ.get("SD_KEY", "")}
 URL_RE = re.compile(r"https?://\S+")
-links = {}  # message_id -> url
+links = {}  # (chat_id, message_id) -> url or photo file_id; message ids repeat across chats
+LINKS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "links.txt")
 
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    await u.message.reply_text("أرسل:\n• رابط فيديو (تيك توك، انستا، يوتيوب، X…) للتحميل\n• صورة لأكتب لك البرومبت حقها\n• /img وصف الصورة لتوليد صورة")
+    await u.message.reply_text("أرسل:\n• رابط فيديو (تيك توك، انستا، يوتيوب، X…) للتحميل\n• صورة لأكتب لك البرومبت حقها\n• /img وصف الصورة لتوليد صورة\n• /links روابطي في تيليجرام")
 
 async def on_link(u: Update, c: ContextTypes.DEFAULT_TYPE):
     url = URL_RE.search(u.message.text).group()
-    links[u.message.message_id] = url
+    links[(u.message.chat_id, u.message.message_id)] = url
     kb = [[InlineKeyboardButton("🎬 فيديو", callback_data=f"v{u.message.message_id}"),
            InlineKeyboardButton("🎵 صوت", callback_data=f"a{u.message.message_id}")]]
     await u.message.reply_text("وش تبي؟", reply_markup=InlineKeyboardMarkup(kb))
@@ -29,7 +30,7 @@ async def on_link(u: Update, c: ContextTypes.DEFAULT_TYPE):
 async def on_choice(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
     await q.answer()
-    kind, url = q.data[0], links.get(int(q.data[1:]))
+    kind, url = q.data[0], links.get((q.message.chat_id, int(q.data[1:])))
     if not url:
         return await q.edit_message_text("انتهت صلاحيته، أرسله مرة ثانية")
     if kind == "d":
@@ -48,12 +49,14 @@ async def on_choice(u: Update, c: ContextTypes.DEFAULT_TYPE):
         if kind == "a":
             opts |= {"format": "bestaudio/best", "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3"}]}
         else:
-            # Telegram bot upload limit is 50MB
-            opts |= {"format": "best[filesize<50M][ext=mp4]/best[filesize<50M]/best", "merge_output_format": "mp4"}
+            # YouTube rarely has single-file mp4s or known sizes, so cap height and merge with ffmpeg
+            opts |= {"format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv*[height<=720]+ba/b[height<=720]/b", "merge_output_format": "mp4"}
         try:
             with yt_dlp.YoutubeDL(opts) as y:
                 y.extract_info(url)
             path = os.path.join(d, os.listdir(d)[0])
+            if os.path.getsize(path) > 50 * 1024 * 1024:  # Telegram bot upload limit
+                return await q.edit_message_text("❌ الملف أكبر من 50 ميجا، تيليجرام ما يسمح للبوت يرسله. جرّب 🎵 صوت")
             with open(path, "rb") as f:
                 if kind == "a":
                     await q.message.reply_audio(f, read_timeout=300, write_timeout=300)
@@ -88,7 +91,7 @@ async def send_snap(q, url):
 
 async def on_photo(u: Update, c: ContextTypes.DEFAULT_TYPE):
     mid = u.message.message_id
-    links[mid] = u.message.photo[-1].file_id
+    links[(u.message.chat_id, mid)] = u.message.photo[-1].file_id
     kb = [[InlineKeyboardButton("🔍 تحليل", callback_data=f"d{mid}"),
            InlineKeyboardButton("🎨 توليد صورة", callback_data=f"g{mid}")]]
     await u.message.reply_text("وش تبي أسوي بالصورة؟", reply_markup=InlineKeyboardMarkup(kb))
@@ -126,22 +129,8 @@ async def describe(q, c, file_id):
             return await msg.edit_text(r.text)
         except Exception as e:
             return await msg.edit_text(f"❌ فشل: {str(e)[:300]}")
-    # shortcut: Pollinations free API caps requests at 16k chars, so only tiny images fit; use SD_URL for real quality
-    from PIL import Image
-    import io
-    im = Image.open(io.BytesIO(data)).convert("RGB"); im.thumbnail((200, 200))
-    buf = io.BytesIO(); im.save(buf, "JPEG", quality=40)
-    b64 = base64.b64encode(buf.getvalue()).decode()
-    try:
-        r = requests.post("https://text.pollinations.ai/openai", timeout=120, json={
-            "model": "openai",
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "Write a detailed English text-to-image prompt that would recreate this image: subject, style, composition, lighting, colors, camera/lens, mood. Output only the prompt."},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}]})
-        r.raise_for_status()
-        await msg.edit_text(r.json()["choices"][0]["message"]["content"])
-    except Exception as e:
-        await msg.edit_text(f"❌ فشل: {str(e)[:300]}")
+    # Pollinations dropped image input for anonymous use (Dec 2026), so there is no free fallback
+    await msg.edit_text("❌ تحليل الصورة يحتاج سيرفر Colab شغال")
 
 async def img(u: Update, c: ContextTypes.DEFAULT_TYPE):
     prompt = " ".join(c.args)
@@ -158,9 +147,31 @@ async def img(u: Update, c: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await msg.edit_text(f"❌ فشل: {str(e)[:300]}")
 
+def read_links():
+    out = []
+    for line in open(LINKS_FILE, encoding="utf-8") if os.path.exists(LINKS_FILE) else []:
+        if line.lstrip().startswith("#") or "=" not in line:
+            continue
+        value = line.split("=", 1)[1].strip()
+        if not value:
+            continue  # empty slot
+        name, _, target = value.rpartition("|")
+        target = target.strip()
+        url = target if target.startswith("http") else "https://t.me/" + target.lstrip("@")
+        out.append((name.strip() or target, url))
+    return out
+
+async def my_links(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    items = read_links()  # read every time so edits to links.txt need no restart
+    if not items:
+        return await u.message.reply_text("ما فيه روابط للحين. عبّها في ملف links.txt جنب البوت")
+    kb = [[InlineKeyboardButton(n, url=l)] for n, l in items]
+    await u.message.reply_text("📌 روابطي:", reply_markup=InlineKeyboardMarkup(kb))
+
 app = Application.builder().token(TOKEN).build()
 app.add_handler(CommandHandler("start", start))
 app.add_handler(CommandHandler("img", img))
+app.add_handler(CommandHandler("links", my_links))
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 app.add_handler(MessageHandler(filters.PHOTO, on_photo))
 app.add_handler(CallbackQueryHandler(on_choice))
